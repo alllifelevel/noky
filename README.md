@@ -58,7 +58,7 @@ Missing a language, script or layout? [Open a request](../../issues/new?labels=l
 ## Feedback & support
 
 - Something not working on the site? [Open an issue](../../issues/new).
-- Questions about the app: see the [Play Store listing](https://play.google.com/store/apps/details?id=app.allstudio.noky) or email **alllifelevel@gmail.com**.
+- Questions about the app: see the [Play Store listing](https://play.google.com/store/apps/details?id=app.allstudio.noky) or email **support@allstudio.app**.
 - Privacy: [noky.allstudio.app/privacy-policy.html](https://noky.allstudio.app/privacy-policy.html)
 
 ---
