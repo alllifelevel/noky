@@ -21,6 +21,7 @@ GitHub Actions runner without installing anything.
 import hashlib
 import io
 import json
+import math
 import os
 import re
 import shutil
@@ -170,19 +171,72 @@ def check_layout(layout) -> dict:
 # but be partly broken.
 ACTION_TYPES = {"CommitText", "KeyCode", "Combo", "SwitchLayer", "ToggleModifier", "SwitchMode", "SwitchLayout",
                 "OpenImePicker", "OpenSettings", "HideKeyboard", "VoiceInput", "MoveCursor", "SelectText",
-                "Clipboard", "MultiTap", "GoBack", "EmptySpace", "MousePad"}
+                "Clipboard", "MultiTap", "GoBack", "EmptySpace", "CursorControl"}
 MODIFIERS = {"SHIFT", "CTRL", "ALT", "META", "FN"}
 CLIPBOARD_OPS = {"COPY", "PASTE", "CUT", "SELECT_ALL"}
 MODES = {"NORMAL", "HACKER", "NO_KEYBOARD"}
 DIRECTIONS = {-2, -1, 1, 2}
 SHAPES = {"ROUNDED_RECT", "RECTANGLE", "PILL", "CIRCLE", "SQUIRCLE", "CUT_CORNERS", "HEXAGON", "DIAMOND"}
+BRAND_ICON_FILTER_MODES = {"AUTO", "NEGATIVE_TINT", "NEGATIVE", "TINT", "ORIGINAL", "HIDDEN"}
 TOOLBAR_ITEMS = {"SETTINGS", "IME_PICKER", "CLIPBOARD", "COLLAPSE_TO_STRAP", "NEXT_KEYBOARD", "SPECIFIC_KEYBOARD",
                  "CURSOR_LEFT", "CURSOR_RIGHT", "UNDO", "REDO", "SELECT_ALL", "COPY", "PASTE", "EMOJI",
                  "HIDE_KEYBOARD", "VOICE_INPUT", "IME", "NO_KEYBOARD", "LAYOUT_SWITCH"}
+INPUT_ACTION_TYPES = {"CommitText", "KeyCode", "MultiTap", "Clipboard", "MoveCursor", "SelectText", "CursorControl", "VoiceInput"}
+SCENARIO_LAYER_FIELDS = ("numberLayer", "phoneLayer", "dateTimeLayer", "emailLayer", "uriLayer", "passwordLayer", "postalLayer", "searchLayer")
 
 
 def _is_int(v):
     return isinstance(v, int) and not isinstance(v, bool)
+
+
+def _is_finite_num(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+
+
+def _collect_layer_targets(action, layers: dict, out: set, depth: int = 0):
+    if not isinstance(action, dict) or depth > 4:
+        return
+    t = action.get("type", "CommitText")
+    if t == "SwitchLayer":
+        target = action.get("targetLayer")
+        if target in layers:
+            out.add(target)
+    elif t == "ToggleModifier":
+        mod = action.get("modifier")
+        if mod == "SHIFT" and "shift" in layers:
+            out.add("shift")
+        elif mod == "FN" and "fn" in layers:
+            out.add("fn")
+    elif t == "Combo" and depth < 4:
+        for sub in action.get("actions") or []:
+            _collect_layer_targets(sub, layers, out, depth + 1)
+
+
+def _action_exits_layer(action, current_lid: str, layers: dict, depth: int = 0) -> bool:
+    if not isinstance(action, dict) or depth > 4:
+        return False
+    t = action.get("type", "CommitText")
+    if t == "SwitchLayer":
+        target = action.get("targetLayer")
+        return target in layers and target != current_lid
+    if t in ("GoBack", "SwitchLayout", "SwitchMode"):
+        return True
+    if t == "ToggleModifier":
+        return action.get("modifier") == "FN" and current_lid == "fn"
+    if t == "Combo" and depth < 4:
+        return any(_action_exits_layer(sub, current_lid, layers, depth + 1) for sub in (action.get("actions") or []))
+    return False
+
+
+def _action_produces_input(action, depth: int = 0) -> bool:
+    if not isinstance(action, dict) or depth > 4:
+        return False
+    t = action.get("type", "CommitText")
+    if t in INPUT_ACTION_TYPES:
+        return True
+    if t == "Combo" and depth < 4:
+        return any(_action_produces_input(sub, depth + 1) for sub in (action.get("actions") or []))
+    return False
 
 
 def check_action(action, layers: dict, package_ids: set, rules: dict, where: str, errors: list, warnings: list, depth=0):
@@ -198,6 +252,9 @@ def check_action(action, layers: dict, package_ids: set, rules: dict, where: str
     elif t == "KeyCode":
         if not _is_int(action.get("keyCode")) or action.get("keyCode") <= 0:
             errors.append(f"{where}: key code is missing or invalid.")
+        meta = action.get("metaState")
+        if meta is not None and (not _is_int(meta) or meta < 0):
+            errors.append(f"{where}: key code metaState must be a non-negative integer.")
     elif t == "SwitchLayer":
         target = action.get("targetLayer")
         if target not in layers:
@@ -222,7 +279,9 @@ def check_action(action, layers: dict, package_ids: set, rules: dict, where: str
         acts = action.get("actions")
         if not isinstance(acts, list) or not acts:
             errors.append(f"{where}: combo key has no actions.")
-        elif depth < 4:
+        elif depth >= 4:
+            errors.append(f"{where}: combo nesting exceeds maximum depth of 4.")
+        else:
             for a in acts:
                 check_action(a, layers, package_ids, rules, where, errors, warnings, depth + 1)
     elif t == "SwitchLayout":
@@ -244,36 +303,97 @@ def check_keyboard_behaviour(layout: dict, package_ids: set, rules: dict):
 
     if usable(layers[initial]) == 0:
         errors.append(f"The first layer (`{initial}`) has no keys.")
+
+    has_input_key = False
     for lid, layer in layers.items():
         if lid != initial and usable(layer) == 0:
             warnings.append(f"Layer `{lid}` has no keys.")
         seen = set()
+        layer_has_exit = False
         for ri, row in enumerate(layer.get("rows", [])):
+            rw = row.get("rowWeight")
+            if rw is not None and (not _is_finite_num(rw) or rw <= 0):
+                errors.append(f"Layer `{lid}`, row {ri + 1}: `rowWeight` must be a finite number greater than 0.")
+            rh = row.get("rowHeightDp")
+            if rh is not None and (not _is_finite_num(rh) or rh < 20.0 or rh > 120.0):
+                warnings.append(f"Layer `{lid}`, row {ri + 1}: `rowHeightDp` should be between 20 and 120 dp.")
             for k in row.get("keys", []):
                 kid = k.get("id") or "?"
                 where = f"Layer `{lid}`, key `{k.get('label') or kid}`"
+                w = k.get("weight")
+                if w is not None and (not _is_finite_num(w) or w <= 0):
+                    errors.append(f"{where}: `weight` must be a finite number greater than 0.")
+                hr = k.get("heightRatio")
+                if hr is not None and (not _is_finite_num(hr) or hr < 0.05 or hr > 1.0):
+                    errors.append(f"{where}: `heightRatio` must be between 0.05 and 1.0.")
+                ml = k.get("maxLabelLines")
+                if ml is not None and (not _is_int(ml) or ml < 1 or ml > 3):
+                    errors.append(f"{where}: `maxLabelLines` must be an integer between 1 and 3.")
                 if (k.get("action") or {}).get("type") == "EmptySpace":
                     continue
                 check_action(k.get("action"), layers, package_ids, rules, where, errors, warnings)
                 if k.get("longPressAction") is not None:
                     check_action(k["longPressAction"], layers, package_ids, rules, where + " (hold)", errors, warnings)
+                if _action_produces_input(k.get("action")) or _action_produces_input(k.get("longPressAction")):
+                    has_input_key = True
+                if _action_exits_layer(k.get("action"), lid, layers) or _action_exits_layer(k.get("longPressAction"), lid, layers):
+                    layer_has_exit = True
                 if kid in seen:
                     warnings.append(f"Layer `{lid}` has more than one key with id `{kid}`.")
                 seen.add(kid)
                 shape = (k.get("customStyle") or {}).get("shape")
                 if shape is not None and shape not in SHAPES:
                     warnings.append(f"{where}: unknown key shape `{shape}` — Noky will use the default shape.")
+        if lid != initial and lid != "shift" and usable(layer) > 0 and not layer_has_exit:
+            errors.append(f"Layer `{lid}` has no exit — add a key that switches back or returns to another layer.")
+
+    if not has_input_key:
+        errors.append("This keyboard has no keys that produce input (text, key codes, cursor control, or clipboard).")
 
     rules_cfg = layout.get("scenarioRules") or {}
-    for field in ("numberLayer", "phoneLayer", "dateTimeLayer", "emailLayer", "uriLayer", "passwordLayer", "postalLayer", "searchLayer"):
+    scenario_roots = set()
+    for field in SCENARIO_LAYER_FIELDS:
         target = rules_cfg.get(field)
-        if target not in (None, "", "none") and target not in layers:
-            warnings.append(f"Auto-switch `{field}` points to layer `{target}`, which doesn't exist.")
+        if target not in (None, "", "none"):
+            if target not in layers:
+                errors.append(f"Auto-switch `{field}` points to layer `{target}`, which doesn't exist.")
+            else:
+                scenario_roots.add(target)
+
+    # BFS reachability from initialLayer + scenarioRules targets (§12.6).
+    reachable = set()
+    queue = [initial] + sorted(scenario_roots)
+    while queue:
+        cur = queue.pop(0)
+        if cur in reachable or cur not in layers:
+            continue
+        reachable.add(cur)
+        next_targets = set()
+        for row in layers[cur].get("rows", []):
+            for k in row.get("keys", []):
+                if (k.get("action") or {}).get("type") == "EmptySpace":
+                    continue
+                _collect_layer_targets(k.get("action"), layers, next_targets)
+                _collect_layer_targets(k.get("longPressAction"), layers, next_targets)
+        for nxt in next_targets:
+            if nxt not in reachable:
+                queue.append(nxt)
+    for lid in layers:
+        if lid != initial and lid not in reachable:
+            errors.append(f"Layer `{lid}` is unreachable from `{initial}` — add a SwitchLayer key or scenario rule pointing to it.")
+
+    imp = layout.get("impersonatesIds")
+    if imp is not None and (not isinstance(imp, list) or any(not isinstance(x, str) for x in imp)):
+        errors.append("`impersonatesIds` must be an array of keyboard ID strings.")
+
     bar = layout.get("suggestionBarStyle")
     if isinstance(bar, dict):
         for token in bar.get("toolbarItems") or []:
             if not isinstance(token, str) or token.split(":", 1)[0].strip().upper() not in TOOLBAR_ITEMS:
                 warnings.append(f"Suggestion bar tool `{token}` is unknown and will be skipped.")
+        bfm = bar.get("brandIconFilterMode")
+        if bfm is not None and (not isinstance(bfm, str) or bfm.strip().upper() not in BRAND_ICON_FILTER_MODES):
+            warnings.append(f"Suggestion bar brandIconFilterMode `{bfm}` is unknown and will default to AUTO.")
     return errors, warnings
 
 
